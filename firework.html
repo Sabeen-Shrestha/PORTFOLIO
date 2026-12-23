@@ -1,0 +1,669 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Firework</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #040308;
+    --gold: #ffd470;
+    --amber: #ff8c2b;
+  }
+  html, body {
+    height: 100%;
+    margin: 0;
+    background: var(--bg);
+    color: #fff;
+    font-family: "Inter", system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+    user-select: none;
+  }
+  canvas {
+    display: block;
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+  .hud-pill {
+    background: rgba(12, 10, 20, 0.58);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 212, 112, 0.25);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6), 0 0 20px rgba(255, 168, 56, 0.08);
+  }
+  .glow-btn {
+    background: linear-gradient(135deg, rgba(255, 212, 112, 0.24), rgba(255, 115, 36, 0.2));
+    border: 1px solid rgba(255, 212, 112, 0.48);
+    box-shadow: 0 0 18px rgba(255, 168, 56, 0.22);
+    transition: all 0.2s ease;
+  }
+  .glow-btn:hover {
+    background: linear-gradient(135deg, rgba(255, 212, 112, 0.38), rgba(255, 115, 36, 0.34));
+    box-shadow: 0 0 26px rgba(255, 190, 70, 0.45);
+    transform: translateY(-1px);
+  }
+  .glow-btn:active {
+    transform: scale(0.96);
+  }
+  .title-text {
+    text-shadow: 0 0 18px rgba(255, 196, 77, 0.55), 0 0 40px rgba(255, 120, 20, 0.25);
+  }
+  input[type="file"] {
+    display: none;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+
+<!-- Subtle top-left title -->
+<div class="fixed top-5 left-5 pointer-events-none z-10">
+  <div class="text-[11px] uppercase tracking-[0.28em] text-amber-200/70 font-semibold">Use Your Photo to Create</div>
+  <h1 class="text-2xl sm:text-3xl font-black tracking-tight text-amber-100 title-text">ART</h1>
+</div>
+
+<!-- Minimal bottom controls -->
+<div class="fixed bottom-5 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2.5 px-3 py-2 rounded-full hud-pill">
+  <button id="launchBtn" class="glow-btn rounded-full px-4 py-1.5 text-xs sm:text-sm font-semibold text-amber-100 cursor-pointer whitespace-nowrap">
+    Launch Firework
+  </button>
+  <button id="autoBtn" class="rounded-full px-3.5 py-1.5 text-xs sm:text-sm font-medium text-white/80 hover:text-white border border-white/15 bg-white/5 hover:bg-white/10 transition cursor-pointer whitespace-nowrap">
+    Auto: ON
+  </button>
+  <label class="rounded-full px-3.5 py-1.5 text-xs sm:text-sm font-medium text-amber-200/90 hover:text-amber-100 border border-amber-200/25 bg-amber-400/10 hover:bg-amber-400/20 transition cursor-pointer whitespace-nowrap">
+    Use Your Photo
+    <input id="fileInput" type="file" accept="image/*">
+  </label>
+</div>
+
+<!-- Hidden status message box -->
+<div id="toast" class="fixed top-5 right-5 z-20 px-4 py-2 rounded-xl hud-pill text-xs text-amber-100 opacity-0 pointer-events-none transition-opacity duration-300"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  let W = 0, H = 0, DPR = 1, groundY = 0;
+
+  const GLYPHS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz@#$%&*+=-:/\\|?!^~<>[]{}';
+  const DENSE_GLYPHS = '@#$%&WM8B0QRNK';
+  const MID_GLYPHS = '0123456789ABCDEFGHJLPSTUVXYZ*+=?';
+  const LIGHT_GLYPHS = '.:;-~^!|/\\ijlt';
+
+  let autoLoop = true;
+  let phase = 'launch';
+  let phaseTime = 0;
+  let lastNow = performance.now();
+
+  let rocket = { startX: 0, x: 0, y: 0, targetX: 0, targetY: 0, trail: [] };
+  let burst = { x: 0, y: 0, radius: 0, maxRadius: 0, alpha: 0, flash: 0, sparks: [], rings: [] };
+
+  const stars = Array.from({ length: 110 }, () => ({
+    x: Math.random(),
+    y: Math.random(),
+    r: 0.4 + Math.random() * 1.4,
+    a: 0.15 + Math.random() * 0.55,
+    sp: 0.5 + Math.random() * 2.0,
+    ph: Math.random() * Math.PI * 2
+  }));
+
+  let grid = [];
+  let cellW = 5, cellH = 6;
+  let activeImage = null;
+
+  function showToast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.style.opacity = '1';
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => { el.style.opacity = '0'; }, 2800);
+  }
+
+  // Rolling earth terrain height function
+  function getGroundHeight(x) {
+    return groundY
+      + Math.sin(x * 0.0045) * 14
+      + Math.sin(x * 0.011 + 1.4) * 7
+      + Math.sin(x * 0.025 + 2.1) * 3;
+  }
+
+  function drawEarth(glowX, glowY, glowIntensity) {
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    for (let x = 0; x <= W; x += 12) {
+      ctx.lineTo(x, getGroundHeight(x));
+    }
+    ctx.lineTo(W, H);
+    ctx.closePath();
+
+    const landGrad = ctx.createLinearGradient(0, groundY - 20, 0, H);
+    landGrad.addColorStop(0, '#161119');
+    landGrad.addColorStop(0.3, '#0b080d');
+    landGrad.addColorStop(1, '#030205');
+    ctx.fillStyle = landGrad;
+    ctx.fill();
+
+    if (glowIntensity > 0.01) {
+      ctx.save();
+      ctx.beginPath();
+      for (let x = 0; x <= W; x += 12) {
+        const y = getGroundHeight(x);
+        if (x === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = `rgba(255, 198, 98, ${(glowIntensity * 0.58).toFixed(3)})`;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      const bg = ctx.createRadialGradient(glowX, groundY + 16, 10, glowX, groundY + 24, W * 0.48);
+      bg.addColorStop(0, `rgba(255, 165, 55, ${(glowIntensity * 0.24).toFixed(3)})`);
+      bg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, groundY - 26, W, H - groundY + 26);
+      ctx.restore();
+    }
+  }
+
+
+  function createFallbackThorCanvas() {
+    const fc = document.createElement('canvas');
+    fc.width = 480;
+    fc.height = 640;
+    const fg = fc.getContext('2d');
+    fg.fillStyle = '#000';
+    fg.fillRect(0, 0, fc.width, fc.height);
+
+    // Stormy golden aura behind Thor
+    const aura = fg.createRadialGradient(240, 260, 20, 240, 260, 250);
+    aura.addColorStop(0, 'rgba(255, 220, 120, 0.9)');
+    aura.addColorStop(0.4, 'rgba(255, 130, 30, 0.45)');
+    aura.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    fg.fillStyle = aura;
+    fg.fillRect(0, 0, 480, 640);
+
+    // Flowing crimson cape
+    fg.fillStyle = '#5a1414';
+    fg.beginPath();
+    fg.moveTo(150, 210);
+    fg.quadraticCurveTo(95, 110, 220, 95);
+    fg.quadraticCurveTo(335, 90, 355, 220);
+    fg.lineTo(310, 480);
+    fg.lineTo(130, 470);
+    fg.closePath();
+    fg.fill();
+
+    // Armored torso
+    const armor = fg.createLinearGradient(150, 220, 330, 470);
+    armor.addColorStop(0, '#c7a45a');
+    armor.addColorStop(0.5, '#6b532e');
+    armor.addColorStop(1, '#2c2218');
+    fg.fillStyle = armor;
+    fg.beginPath();
+    fg.moveTo(145, 245);
+    fg.lineTo(335, 245);
+    fg.lineTo(300, 460);
+    fg.lineTo(180, 460);
+    fg.closePath();
+    fg.fill();
+
+    // Chest discs
+    fg.fillStyle = '#ffd98a';
+    fg.beginPath(); fg.arc(200, 290, 22, 0, Math.PI * 2); fg.fill();
+    fg.beginPath(); fg.arc(280, 290, 22, 0, Math.PI * 2); fg.fill();
+
+    // Head & beard
+    fg.fillStyle = '#c88b62';
+    fg.beginPath(); fg.ellipse(240, 195, 42, 54, 0, 0, Math.PI * 2); fg.fill();
+    fg.fillStyle = '#3a2618';
+    fg.beginPath(); fg.arc(240, 165, 44, Math.PI, Math.PI * 2); fg.fill();
+    fg.beginPath(); fg.ellipse(240, 232, 34, 22, 0, 0, Math.PI); fg.fill();
+
+    // Fiery right arm
+    const arm = fg.createRadialGradient(115, 285, 8, 125, 285, 78);
+    arm.addColorStop(0, '#fff7d1');
+    arm.addColorStop(0.45, '#ff9c2a');
+    arm.addColorStop(1, 'rgba(255,90,10,0)');
+    fg.fillStyle = arm;
+    fg.fillRect(40, 210, 160, 150);
+
+    // Crackling lightning bolts
+    fg.strokeStyle = '#fff5c4';
+    fg.lineWidth = 4;
+    fg.shadowColor = '#ffb838';
+    fg.shadowBlur = 14;
+    const drawBolt = (pts) => {
+      fg.beginPath();
+      fg.moveTo(pts[0][0], pts[0][1]);
+      for (let i = 1; i < pts.length; i++) fg.lineTo(pts[i][0], pts[i][1]);
+      fg.stroke();
+    };
+    drawBolt([[260, 0], [240, 80], [275, 130], [235, 195], [260, 260], [210, 350], [240, 480], [190, 640]]);
+    drawBolt([[0, 220], [80, 260], [130, 290], [195, 275]]);
+    drawBolt([[480, 180], [390, 240], [340, 270], [285, 295]]);
+    drawBolt([[240, 480], [300, 540], [280, 640]]);
+
+    return fc;
+  }
+
+  function buildGridFromSource(srcEl) {
+    const imgW = srcEl.naturalWidth || srcEl.width || 480;
+    const imgH = srcEl.naturalHeight || srcEl.height || 640;
+
+    // Cover-scale centered around the sky burst so NO rectangular photo ratio ever appears
+    const skyH = groundY - 12;
+    const imgAspect = imgW / imgH;
+    const scrAspect = W / skyH;
+    let drawW, drawH;
+    if (scrAspect > imgAspect) {
+      drawW = W * 0.92;
+      drawH = drawW / imgAspect;
+    } else {
+      drawH = skyH * 1.08;
+      drawW = drawH * imgAspect;
+    }
+    const drawX = (W - drawW) * 0.5;
+    const drawY = (skyH - drawH) * 0.42;
+
+    const targetCols = Math.max(120, Math.min(210, Math.floor(W / (W < 640 ? 4.2 : 5.0))));
+    cellW = W / targetCols;
+    cellH = cellW * 1.08;
+    const cols = Math.floor(W / cellW);
+    const rows = Math.floor(skyH / cellH);
+
+    // Paint the source centered into an offscreen sky-sized canvas
+    const oc = document.createElement('canvas');
+    oc.width = cols;
+    oc.height = rows;
+    const og = oc.getContext('2d', { willReadFrequently: true });
+    og.fillStyle = '#000';
+    og.fillRect(0, 0, cols, rows);
+    og.drawImage(
+      srcEl,
+      (drawX / W) * cols,
+      (drawY / skyH) * rows,
+      (drawW / W) * cols,
+      (drawH / skyH) * rows
+    );
+    const data = og.getImageData(0, 0, cols, rows).data;
+
+    const cx = W * 0.5;
+    const cy = skyH * 0.44;
+    const maxSkyR = Math.min(W, skyH) * 0.58;
+    let maxDist = 1;
+    grid = [];
+
+    for (let ry = 0; ry < rows; ry++) {
+      for (let cxIdx = 0; cxIdx < cols; cxIdx++) {
+        const i = (ry * cols + cxIdx) * 4;
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+
+        const px = cxIdx * cellW + cellW * 0.5;
+        const py = ry * cellH + cellH * 0.5;
+        const dist = Math.hypot(px - cx, py - cy);
+
+        // Compute saturation / warmth to distinguish Thor (skin, armor, crimson cape) and golden lightning from gray storm clouds
+        const maxC = Math.max(r, g, b);
+        const minC = Math.min(r, g, b);
+        const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
+        const isLightning = lum > 0.68 || (lum > 0.52 && sat > 0.32 && r > b + 35);
+        const isSubjectCore = dist < maxSkyR * 0.72 && (lum > 0.22 || (lum > 0.14 && sat > 0.25));
+
+        // Focus strictly on the subject and bright lightning; drop gray/dark background clouds
+        if (!isLightning && !isSubjectCore) continue;
+
+        // Irregular organic noise edge (no fixed circle, no photo rectangle)
+        const ang = Math.atan2(py - cy, px - cx);
+        const wave = 1
+          + 0.18 * Math.sin(ang * 5 + 0.7)
+          + 0.12 * Math.sin(ang * 9 - 1.3)
+          + 0.08 * Math.sin(ang * 13 + 2.1);
+        const normR = dist / (maxSkyR * wave);
+        if (!isLightning && normR > 0.72 && Math.random() < (normR - 0.72) * 2.8) continue;
+
+        if (dist > maxDist) maxDist = dist;
+
+        const boost = isLightning ? 1.55 : 1.4;
+        const cr = Math.min(255, Math.round(r * boost));
+        const cg = Math.min(255, Math.round(g * boost));
+        const cb = Math.min(255, Math.round(b * boost));
+
+        const pool = isLightning ? DENSE_GLYPHS : lum > 0.36 ? MID_GLYPHS : LIGHT_GLYPHS;
+        const ch = pool[Math.floor(Math.random() * pool.length)];
+
+        const pAng = ang + (Math.random() - 0.5) * 0.5;
+        const expSpd = 28 + Math.random() * 95;
+
+        grid.push({
+          homeX: px, homeY: py,
+          x: px, y: py,
+          vx: Math.cos(pAng) * expSpd,
+          vy: Math.sin(pAng) * expSpd - 20 - Math.random() * 45,
+          drag: 0.96 + Math.random() * 0.025,
+          gravity: 240 + Math.random() * 140,
+          bounce: 0.28 + Math.random() * 0.22,
+          bounced: false,
+          dist,
+          r: cr, g: cg, b: cb,
+          lum,
+          ch,
+          flickerSeed: Math.random() * 100,
+          isLightning
+        });
+      }
+    }
+
+    burst.maxRadius = maxDist * 1.15;
+  }
+
+  function startLaunch() {
+    phase = 'launch';
+    phaseTime = 0;
+    const tx = W * 0.5;
+    const ty = H * 0.42;
+    const launchX = tx + (Math.random() - 0.5) * (W * 0.16);
+    rocket = {
+      startX: launchX,
+      x: launchX,
+      y: getGroundHeight(launchX),
+      targetX: tx,
+      targetY: ty,
+      trail: []
+    };
+    burst.radius = 0;
+    burst.alpha = 0;
+    burst.flash = 0;
+    burst.sparks = [];
+    burst.rings = [];
+
+    for (let i = 0; i < grid.length; i++) {
+      const pt = grid[i];
+      pt.x = pt.homeX;
+      pt.y = pt.homeY;
+      pt.bounced = false;
+      const ang = Math.atan2(pt.homeY - ty, pt.homeX - tx) + (Math.random() - 0.5) * 0.5;
+      const expSpd = 28 + Math.random() * 95;
+      pt.vx = Math.cos(ang) * expSpd;
+      pt.vy = Math.sin(ang) * expSpd - 20 - Math.random() * 45;
+    }
+  }
+
+  function triggerBurst(x, y) {
+    phase = 'reveal';
+    phaseTime = 0;
+    burst.x = x;
+    burst.y = y;
+    burst.radius = 12;
+    burst.alpha = 1;
+    burst.flash = 1;
+    burst.sparks = [];
+    burst.rings = [
+      { r: 10, maxR: Math.max(W, H) * 0.6, a: 0.9, w: 3 },
+      { r: 5, maxR: Math.max(W, H) * 0.42, a: 0.7, w: 2 }
+    ];
+
+    const colors = ['255,244,195', '255,204,92', '255,140,40', '255,95,45', '255,255,255'];
+    for (let i = 0; i < 160; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 80 + Math.random() * 320;
+      const life = 1.0 + Math.random() * 1.8;
+      burst.sparks.push({
+        x, y,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd,
+        life,
+        maxLife: life,
+        col: colors[Math.floor(Math.random() * colors.length)],
+        ch: GLYPHS[Math.floor(Math.random() * GLYPHS.length)]
+      });
+    }
+  }
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    groundY = H - Math.max(54, H * 0.085);
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    if (activeImage) buildGridFromSource(activeImage);
+  }
+  window.addEventListener('resize', resize);
+
+  // Controls
+  document.getElementById('launchBtn').addEventListener('click', startLaunch);
+  document.getElementById('autoBtn').addEventListener('click', (e) => {
+    autoLoop = !autoLoop;
+    e.currentTarget.textContent = `Auto: ${autoLoop ? 'ON' : 'OFF'}`;
+  });
+  document.getElementById('fileInput').addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      activeImage = img;
+      buildGridFromSource(img);
+      startLaunch();
+      showToast('Photo loaded — launching!');
+    };
+    img.src = url;
+  });
+
+  // Main animation loop
+  function loop(now) {
+    requestAnimationFrame(loop);
+    const dt = Math.min(0.05, (now - lastNow) / 1000);
+    lastNow = now;
+    phaseTime += dt;
+
+    // Night sky gradient
+    const sky = ctx.createRadialGradient(W * 0.5, H * 0.42, 20, W * 0.5, H * 0.5, Math.max(W, H) * 0.85);
+    sky.addColorStop(0, '#120d1a');
+    sky.addColorStop(0.55, '#07050c');
+    sky.addColorStop(1, '#030206');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle twinkling stars
+    for (let i = 0; i < stars.length; i++) {
+      const s = stars[i];
+      const tw = 0.5 + 0.5 * Math.sin(now * 0.001 * s.sp + s.ph);
+      ctx.fillStyle = `rgba(255,240,210,${(s.a * tw).toFixed(2)})`;
+      ctx.fillRect(s.x * W, s.y * groundY, s.r, s.r);
+    }
+
+    // ---- Phase 1: Firecracker Ascent ----
+    if (phase === 'launch') {
+      const dur = 4.0;
+      const t = Math.min(1, phaseTime / dur);
+      const ease = 1 - Math.pow(1 - t, 3);
+      const sway = Math.sin(t * Math.PI * 3.5) * (1 - t) * 18;
+      const startY = getGroundHeight(rocket.startX);
+      rocket.x = rocket.startX + (rocket.targetX - rocket.startX) * ease + sway;
+      rocket.y = startY + (rocket.targetY - startY) * ease;
+
+      // Add glowing symbol trail sparks
+      for (let i = 0; i < 4; i++) {
+        rocket.trail.push({
+          x: rocket.x + (Math.random() - 0.5) * 8,
+          y: rocket.y + (Math.random() - 0.5) * 8,
+          vx: (Math.random() - 0.5) * 45,
+          vy: 20 + Math.random() * 55,
+          life: 0.65 + Math.random() * 0.5,
+          maxLife: 1.15,
+          ch: GLYPHS[Math.floor(Math.random() * GLYPHS.length)]
+        });
+      }
+
+      ctx.font = 'bold 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let i = rocket.trail.length - 1; i >= 0; i--) {
+        const tr = rocket.trail[i];
+        tr.x += tr.vx * dt;
+        tr.y += tr.vy * dt;
+        tr.vy += 80 * dt;
+        tr.life -= dt;
+        if (tr.life <= 0) { rocket.trail.splice(i, 1); continue; }
+        const a = tr.life / tr.maxLife;
+        ctx.fillStyle = `rgba(255, ${Math.floor(140 + 115 * a)}, ${Math.floor(50 + 150 * a)}, ${a.toFixed(2)})`;
+        ctx.fillText(tr.ch, tr.x, tr.y);
+      }
+
+      // Rocket head glow
+      const rg = ctx.createRadialGradient(rocket.x, rocket.y, 1, rocket.x, rocket.y, 26);
+      rg.addColorStop(0, '#fffdf0');
+      rg.addColorStop(0.3, 'rgba(255, 200, 90, 0.85)');
+      rg.addColorStop(1, 'rgba(255, 110, 20, 0)');
+      ctx.fillStyle = rg;
+      ctx.beginPath();
+      ctx.arc(rocket.x, rocket.y, 26, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawEarth(rocket.x, rocket.y, 0.35 + 0.3 * (1 - t));
+      if (t >= 1) triggerBurst(rocket.x, rocket.y);
+    }
+
+    // ---- Phase 2 & 3: Radial Reveal & Real Physics Falling ----
+    if (phase === 'reveal' || phase === 'fade') {
+      const revealDur = 6.2;
+      const fadeDur = 7.4;
+
+      if (phase === 'reveal') {
+        const t = Math.min(1, phaseTime / revealDur);
+        const easeOut = 1 - Math.pow(1 - t, 2.6);
+        burst.radius = easeOut * burst.maxRadius;
+        burst.alpha = 1;
+        burst.flash = Math.max(0, burst.flash - dt * 1.4);
+        if (t >= 1) { phase = 'fade'; phaseTime = 0; }
+      } else {
+        const t = Math.min(1, phaseTime / fadeDur);
+        burst.alpha = Math.pow(1 - t, 1.15);
+        burst.radius = burst.maxRadius * 1.15;
+        if (t >= 1) { phase = 'pause'; phaseTime = 0; }
+      }
+
+      // Expanding shockwave rings
+      for (let i = 0; i < burst.rings.length; i++) {
+        const rg = burst.rings[i];
+        rg.r += (rg.maxR - rg.r) * dt * 2.2;
+        rg.a = Math.max(0, rg.a - dt * 0.75);
+        if (rg.a > 0.01) {
+          ctx.strokeStyle = `rgba(255, 222, 130, ${rg.a.toFixed(2)})`;
+          ctx.lineWidth = rg.w;
+          ctx.beginPath();
+          ctx.arc(burst.x, burst.y, rg.r, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+
+      // Subtle center flash right at burst moment
+      if (burst.flash > 0.01) {
+        const fl = ctx.createRadialGradient(burst.x, burst.y, 10, burst.x, burst.y, Math.max(W, H) * 0.45);
+        fl.addColorStop(0, `rgba(255, 248, 215, ${(burst.flash * 0.65).toFixed(2)})`);
+        fl.addColorStop(0.35, `rgba(255, 165, 55, ${(burst.flash * 0.25).toFixed(2)})`);
+        fl.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = fl;
+        ctx.fillRect(0, 0, W, H);
+      }
+
+      // Render high-detail glowing ASCII/symbol particles
+      const fontSize = Math.max(6, Math.round(cellH * 1.08));
+      ctx.font = `700 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      const edgeBand = 115;
+      const tick = Math.floor(now / 65);
+
+      for (let i = 0; i < grid.length; i++) {
+        const pt = grid[i];
+        if (pt.dist > burst.radius) continue;
+
+        const edgeFactor = Math.min(1, (burst.radius - pt.dist) / edgeBand);
+        const a = burst.alpha * (0.28 + 0.72 * edgeFactor);
+
+        // Real physics while falling down
+        if (phase === 'fade') {
+          pt.vy += (pt.gravity * 0.52) * dt;
+          pt.vx *= Math.pow(pt.drag, dt * 60);
+          pt.vy *= Math.pow(0.992, dt * 60);
+          pt.x += (pt.vx * 0.62) * dt;
+          pt.y += (pt.vy * 0.62) * dt;
+
+          const gy = getGroundHeight(pt.x);
+          if (pt.y >= gy) {
+            pt.y = gy;
+            if (!pt.bounced && Math.abs(pt.vy) > 40) {
+              pt.vy = -pt.vy * pt.bounce;
+              pt.vx *= 0.65;
+              pt.bounced = true;
+            } else {
+              pt.vy = 0;
+              pt.vx *= 0.85;
+            }
+          }
+        }
+
+        let ch = pt.ch;
+        if (((i + tick + Math.floor(pt.flickerSeed)) % 19) === 0 || pt.isLightning) {
+          ch = GLYPHS[(i + tick * 7) % GLYPHS.length];
+        }
+
+        if (edgeFactor < 0.35 && phase === 'reveal') {
+          ctx.fillStyle = `rgba(255, 240, 175, ${Math.min(1, a * 1.35).toFixed(2)})`;
+        } else {
+          ctx.fillStyle = `rgba(${pt.r},${pt.g},${pt.b},${a.toFixed(2)})`;
+        }
+        ctx.fillText(ch, pt.x, pt.y);
+      }
+
+      // Exploding firework sparks with real gravity & ground bounce
+      ctx.font = 'bold 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+      for (let i = burst.sparks.length - 1; i >= 0; i--) {
+        const sp = burst.sparks[i];
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+        sp.vx *= Math.pow(0.28, dt);
+        sp.vy = sp.vy * Math.pow(0.28, dt) + 210 * dt;
+        const gy = getGroundHeight(sp.x);
+        if (sp.y >= gy) {
+          sp.y = gy;
+          sp.vy = -sp.vy * 0.35;
+          sp.vx *= 0.7;
+        }
+        sp.life -= dt;
+        if (sp.life <= 0) { burst.sparks.splice(i, 1); continue; }
+        const sa = sp.life / sp.maxLife;
+        ctx.fillStyle = `rgba(${sp.col}, ${sa.toFixed(2)})`;
+        ctx.fillText(sp.ch, sp.x, sp.y);
+      }
+
+      drawEarth(burst.x, burst.y, burst.alpha * (0.45 + burst.flash * 0.55));
+    }
+
+    // ---- Phase 4: Brief pause before auto-relaunching ----
+    if (phase === 'pause') {
+      drawEarth(W * 0.5, H * 0.45, 0.05);
+      if (autoLoop && phaseTime > 1.6) startLaunch();
+    }
+  }
+
+  // Initialize with fallback Thor artwork immediately so it runs right away
+  resize();
+  activeImage = createFallbackThorCanvas();
+  buildGridFromSource(activeImage);
+  startLaunch();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
